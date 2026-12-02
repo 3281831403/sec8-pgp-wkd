@@ -83,6 +83,8 @@ def armor_decode(text):
             checksum = stripped[1:]
             continue
         body.append(stripped)
+    if not closed:
+        raise ValueError("armor footer is missing")
     if not body:
         raise ValueError("armor body is empty")
     payload = "".join(body)
@@ -98,6 +100,8 @@ def armor_decode(text):
         raise ValueError("armor checksum is malformed") from exc
     if len(expected) != 3:
         raise ValueError("armor checksum is malformed")
+    if int.from_bytes(expected, "big") != crc24(raw):
+        raise ValueError("armor checksum does not match")
     return raw
 
 
@@ -135,7 +139,7 @@ def parse_packets(data):
                 size = first & 0x03
                 if size == 3:
                     raise ValueError("indeterminate lengths are not allowed")
-                width = {0: 1, 1: 1, 2: 4}[size]
+                width = {0: 1, 1: 2, 2: 4}[size]
                 if offset + width > len(data):
                     raise ValueError("packet length is truncated")
                 length = int.from_bytes(data[offset:offset + width], "big")
@@ -154,7 +158,7 @@ def parse_packets(data):
 
 
 def _fingerprint(body):
-    digest = hashlib.sha1(len(body).to_bytes(2, "big") + bytes(body))
+    digest = hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + bytes(body))
     return digest.hexdigest().upper()
 
 
@@ -276,6 +280,8 @@ def check_structure(block):
     for key in block["subkeys"]:
         if key["algorithm"] not in ALGORITHMS:
             return _bad("structure")
+    if not block["uids"]:
+        return _bad("structure")
     for uid in block["uids"]:
         if not uid["signatures"]:
             return _bad("structure")
@@ -317,7 +323,7 @@ def check_identity(block, address):
         if inside.count("@") != 1:
             continue
         uid_local, _, uid_domain = inside.partition("@")
-        if local in uid_local and uid_domain == domain:
+        if uid_local == local and uid_domain == domain:
             matches.append(uid)
     if not matches:
         return _bad("identity")
@@ -325,7 +331,10 @@ def check_identity(block, address):
 
 
 def _alive(created, window, now):
-    return True
+    """A subkey lives from its creation time for ``window`` seconds."""
+    if window is None:
+        return True
+    return created + window > now
 
 
 def select_encryption_subkey(block, now):
@@ -354,7 +363,9 @@ def select_encryption_subkey(block, now):
         candidates.append((key["created"], key["fingerprint"], key))
     if not candidates:
         return _bad("subkey")
-    candidates.sort(key=lambda item: (item[0], item[1]))
+    # Newest creation wins; ties resolve to the lexicographically smallest
+    # (ascending) fingerprint.
+    candidates.sort(key=lambda item: (-item[0], item[1]))
     chosen = candidates[0][2]
     return {"ok": True, "reason": None, "subkey": chosen["fingerprint"]}
 
@@ -363,7 +374,7 @@ def wkd_hash(local_part):
     """z-base-32 of the SHA-1 of the lower cased local part."""
     if not isinstance(local_part, str) or not local_part:
         raise ValueError("local part must be a non-empty string")
-    folded = local_part
+    folded = local_part.lower()
     for character in folded:
         if not (character.isalnum() or character in "._-"):
             raise ValueError("local part has a character outside the set")
@@ -411,8 +422,8 @@ def publish(address, armored, policy, now):
     except ValueError:
         return _no("packets")
     stages = (
-        ("identity", lambda: check_identity(block, address)),
         ("structure", lambda: check_structure(block)),
+        ("identity", lambda: check_identity(block, address)),
         ("subkey", lambda: select_encryption_subkey(block, now)),
     )
     verdict = None
